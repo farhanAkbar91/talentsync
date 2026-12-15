@@ -159,7 +159,10 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     async def lifespan(_app: FastAPI) -> AsyncIterator[None]:
         if s.embeddings_enabled:
             _warm_startup_caches(s)
-        yield
+        try:
+            yield
+        finally:
+            _app.state.engine.dispose()
 
     app = FastAPI(title=s.app_name, version=APP_VERSION, lifespan=lifespan)
     # Settings & engine terikat ke instance aplikasi (memudahkan pengujian terisolasi).

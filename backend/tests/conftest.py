@@ -62,10 +62,21 @@ def _reset_recommendation_cache():
     recommendation_service.reset_recommendation_cache()
 
 
+@pytest.fixture(autouse=True)
+def _disable_lifespan_prewarm(monkeypatch):
+    """Jangan pernah menjalankan prewarm embedding/DB produksi saat TestClient startup."""
+    import app.main as app_main
+
+    monkeypatch.setattr(app_main, "_warm_startup_caches", lambda _settings: None)
+
+
 @pytest.fixture()
 def db_engine() -> Generator:
     if TEST_DATABASE_URL:
-        engine = create_engine(TEST_DATABASE_URL)
+        engine = create_engine(
+            TEST_DATABASE_URL,
+            connect_args={"options": "-c lock_timeout=10000"},
+        )
         Base.metadata.drop_all(engine)
         Base.metadata.create_all(engine)
     else:
@@ -75,8 +86,10 @@ def db_engine() -> Generator:
         tmp_dir = tempfile.mkdtemp(prefix="ts-test-")
         engine = create_engine(f"sqlite:///{Path(tmp_dir) / 'test.db'}")
         Base.metadata.create_all(engine)
-    yield engine
-    engine.dispose()
+    try:
+        yield engine
+    finally:
+        engine.dispose()
 
 
 @pytest.fixture()

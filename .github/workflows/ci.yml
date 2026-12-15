@@ -8,6 +8,7 @@ on:
 jobs:
   backend:
     runs-on: ubuntu-latest
+    timeout-minutes: 15
     defaults:
       run:
         working-directory: backend
@@ -30,6 +31,8 @@ jobs:
       DATABASE_URL: postgresql+psycopg://postgres:postgres@localhost:5432/talentsync
       DATABASE_URL_TEST: postgresql+psycopg://postgres:postgres@localhost:5432/talentsync
       SECRET_KEY: ci-only-secret-key-0123456789abcdef0123456789abcdef
+      EMBEDDINGS_ENABLED: "false"
+      EMBEDDING_PREWARM_SYNC: "false"
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
@@ -46,10 +49,11 @@ jobs:
       - name: Migrations (alembic upgrade head — PostgreSQL + pgvector asli)
         run: alembic upgrade head
       - name: Tests (pytest terhadap PostgreSQL)
-        run: pytest -q
+        run: pytest -q --durations=20
 
   frontend:
     runs-on: ubuntu-latest
+    timeout-minutes: 10
     defaults:
       run:
         working-directory: frontend

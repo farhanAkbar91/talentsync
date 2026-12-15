@@ -644,21 +644,23 @@ def test_upsert_overwrites_row_committed_by_concurrent_session(db_engine, monkey
     """Baris yang dibuat session lain (request konkuren yang menang balapan)
     TIDAK boleh memicu UniqueViolation — upsert harus menimpanya dengan aman."""
     monkeypatch.setattr(embedding_service, "get_embedder", _fake_factory)
-    db = _plain_session(db_engine)
-    hr = _seed_user(db, "hr-upsert-race@example.dev", role="hr")
-    company = _seed_company(db, hr)
-    job = _seed_job(db, hr, company, status="active")
+    with _plain_session(db_engine) as db:
+        hr = _seed_user(db, "hr-upsert-race@example.dev", role="hr")
+        company = _seed_company(db, hr)
+        job = _seed_job(db, hr, company, status="active")
+        job_id = job.id
     settings = _svc_settings()
 
     # Session "penulis lain": buat embedding lalu commit (menang balapan).
     other_factory = sessionmaker(bind=db_engine, autoflush=False, expire_on_commit=False)
     with other_factory() as other:
-        embedding_service.embed_job(other, job.id, settings)
-    committed_row_id = other_factory().scalars(select(JobEmbedding)).all()[0].id
+        embedding_service.embed_job(other, job_id, settings)
+    with other_factory() as check_db:
+        committed_row_id = check_db.scalars(select(JobEmbedding)).all()[0].id
 
     # Session request (beda session) upsert kunci yang sama → tanpa error.
     with other_factory() as request_session:
-        embedding_service.embed_job(request_session, job.id, settings)
+        embedding_service.embed_job(request_session, job_id, settings)
         rows = request_session.scalars(select(JobEmbedding)).all()
         assert len(rows) == 1  # TIDAK duplikat
         assert rows[0].id == committed_row_id  # baris existing diperbarui, bukan baru
@@ -666,7 +668,7 @@ def test_upsert_overwrites_row_committed_by_concurrent_session(db_engine, monkey
     # Ulangi berkali-kali (re-embed berulang) → tetap satu baris, id stabil.
     with other_factory() as request_session:
         for _ in range(3):
-            embedding_service.embed_job(request_session, job.id, settings)
+            embedding_service.embed_job(request_session, job_id, settings)
         rows = request_session.scalars(select(JobEmbedding)).all()
         assert len(rows) == 1
         assert rows[0].id == committed_row_id
@@ -679,10 +681,11 @@ def test_upsert_concurrent_threads_single_row(db_engine, monkeypatch):
     Meniru kondisi nyata incident 21 Nov 2026: endpoint rekomendasi dan hook
     publish men-embed lowongan yang sama dalam waktu bersamaan."""
     monkeypatch.setattr(embedding_service, "get_embedder", _fake_factory)
-    db = _plain_session(db_engine)
-    hr = _seed_user(db, "hr-upsert-threads@example.dev", role="hr")
-    company = _seed_company(db, hr)
-    job = _seed_job(db, hr, company, status="active")
+    with _plain_session(db_engine) as db:
+        hr = _seed_user(db, "hr-upsert-threads@example.dev", role="hr")
+        company = _seed_company(db, hr)
+        job = _seed_job(db, hr, company, status="active")
+        job_id = job.id
     settings = _svc_settings()
 
     factory = sessionmaker(bind=db_engine, autoflush=False, expire_on_commit=False)
@@ -691,7 +694,7 @@ def test_upsert_concurrent_threads_single_row(db_engine, monkeypatch):
     def worker() -> None:
         try:
             with factory() as thread_db:
-                embedding_service.embed_job(thread_db, job.id, settings)
+                embedding_service.embed_job(thread_db, job_id, settings)
         except Exception as exc:  # noqa: BLE001 — diteruskan ke assertion utama
             errors.append(exc)
 
@@ -701,7 +704,8 @@ def test_upsert_concurrent_threads_single_row(db_engine, monkeypatch):
     for thread in threads:
         thread.join(timeout=30)
     assert errors == []
-    assert len(db.scalars(select(JobEmbedding)).all()) == 1
+    with _plain_session(db_engine) as verify_db:
+        assert len(verify_db.scalars(select(JobEmbedding)).all()) == 1
 
 
 # --- Cache hasil encode per proses (optimasi title encoding 22-23 dtk CPU) ---
