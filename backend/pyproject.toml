@@ -16,7 +16,8 @@ dependencies = [
     "email-validator>=2.2",
     "python-multipart>=0.0.12",
     "pymupdf>=1.24",
-    # P3 — AI Engine
+    # P3 — AI Engine & HTTP client (LLM Groq + ingestion)
+    "httpx>=0.28",
     "pgvector>=0.3",     # tipe Vector(384) utk kolom embedding (PostgreSQL)
     "reportlab>=4.2",    # ekspor PDF CV hasil optimasi (M8)
 ]
@@ -24,7 +25,6 @@ dependencies = [
 [project.optional-dependencies]
 dev = [
     "pytest>=8.3",
-    "httpx>=0.28",
     "ruff>=0.8",
 ]
 # Ekstra AI: model embedding lokal (M3). torch di Windows: PyPI = CPU-only;
