@@ -31,7 +31,15 @@ export function clearRefreshToken(): void {
   localStorage.removeItem(REFRESH_KEY);
 }
 
-export const api = axios.create({ baseURL: "/api/v1", timeout: 20_000 });
+function resolveApiV1Base(): string {
+  const raw = (import.meta.env.VITE_API_BASE_URL ?? "").trim().replace(/\/+$/, "");
+  if (!raw) return "/api/v1";
+  return raw.endsWith("/api/v1") ? raw : `${raw}/api/v1`;
+}
+
+export const API_V1_BASE = resolveApiV1Base();
+
+export const api = axios.create({ baseURL: API_V1_BASE, timeout: 20_000 });
 
 api.interceptors.request.use((config) => {
   if (accessToken) {
@@ -54,7 +62,7 @@ async function doRefresh(): Promise<string | null> {
   const refresh = readRefreshToken();
   if (!refresh) return null;
   try {
-    const { data } = await axios.post("/api/v1/auth/refresh", { refresh_token: refresh });
+    const { data } = await axios.post(`${API_V1_BASE}/auth/refresh`, { refresh_token: refresh });
     storeRefreshToken(data.refresh_token);
     accessToken = data.access_token;
     return data.access_token;

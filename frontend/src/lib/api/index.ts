@@ -30,7 +30,7 @@ import type {
 } from "./types";
 
 export * from "./types";
-export { api, extractErrorMessage, extractDetailedErrorMessage } from "./client";
+export { API_V1_BASE, api, extractErrorMessage, extractDetailedErrorMessage } from "./client";
 export {
   setAccessToken,
   setUnauthorizedHandler,

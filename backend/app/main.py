@@ -4,6 +4,8 @@ import logging
 import threading
 import time
 import uuid
+from collections.abc import AsyncIterator
+from contextlib import asynccontextmanager
 
 from fastapi import FastAPI
 from fastapi.middleware.cors import CORSMiddleware
@@ -153,7 +155,13 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     s = settings or get_settings()
     configure_logging(s.log_level)
 
-    app = FastAPI(title=s.app_name, version=APP_VERSION)
+    @asynccontextmanager
+    async def lifespan(_app: FastAPI) -> AsyncIterator[None]:
+        if s.embeddings_enabled:
+            _warm_startup_caches(s)
+        yield
+
+    app = FastAPI(title=s.app_name, version=APP_VERSION, lifespan=lifespan)
     # Settings & engine terikat ke instance aplikasi (memudahkan pengujian terisolasi).
     app.state.settings = s
     app.state.engine = build_engine(s.database_url)
@@ -169,9 +177,6 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     app.add_middleware(RequestIdMiddleware)
 
     register_error_handlers(app)
-
-    if s.embeddings_enabled:
-        _warm_startup_caches(s)
 
     app.include_router(api_router, prefix="/api/v1")
 

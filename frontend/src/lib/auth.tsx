@@ -8,6 +8,7 @@ import {
   type ReactNode,
 } from "react";
 import {
+  API_V1_BASE,
   clearRefreshToken,
   extractDetailedErrorMessage,
   login as apiLogin,
@@ -55,7 +56,7 @@ function restoreSession(): Promise<RestoredSession | null> {
       try {
         // Panggilan langsung via axios (bukan wrapper) agar tidak memicu loop 401.
         const { default: axios } = await import("axios");
-        const { data } = await axios.post<RestoredSession>("/api/v1/auth/refresh", {
+        const { data } = await axios.post<RestoredSession>(`${API_V1_BASE}/auth/refresh`, {
           refresh_token: readRefreshToken(),
         });
         return data;
