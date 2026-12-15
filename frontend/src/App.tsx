@@ -1,6 +1,7 @@
 import { BrowserRouter, Route, Routes } from "react-router-dom";
 import { AuthProvider } from "./lib/auth";
 import { CandidateLayout, HRLayout, RequireRole } from "./components/layout";
+import { BackendReadyGate } from "./components/system/ServerWakeupScreen";
 import Login from "./pages/auth/Login";
 import Register from "./pages/auth/Register";
 import LandingPage from "./pages/Landing";
@@ -34,8 +35,9 @@ function NotFound() {
 
 export default function App() {
   return (
-    <AuthProvider>
-      <BrowserRouter>
+    <BackendReadyGate>
+      <AuthProvider>
+        <BrowserRouter>
         <Routes>
         <Route path="/" element={<LandingPage />} />
         <Route path="/login" element={<Login />} />
@@ -82,7 +84,8 @@ export default function App() {
 
         <Route path="*" element={<NotFound />} />
         </Routes>
-      </BrowserRouter>
-    </AuthProvider>
+        </BrowserRouter>
+      </AuthProvider>
+    </BackendReadyGate>
   );
 }
