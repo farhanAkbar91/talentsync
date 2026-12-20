@@ -13,7 +13,7 @@ import logging
 from fastapi import FastAPI, Request
 from fastapi.exceptions import RequestValidationError
 from fastapi.responses import JSONResponse
-from sqlalchemy.exc import DBAPIError
+from sqlalchemy.exc import DBAPIError, IntegrityError
 from starlette.exceptions import HTTPException as StarletteHTTPException
 
 from app.core.context import request_id_ctx, resolve_request_id
@@ -88,19 +88,46 @@ def register_error_handlers(app: FastAPI) -> None:
             422, "Payload tidak valid.", details, request_id=resolve_request_id(request)
         )
 
+    @app.exception_handler(IntegrityError)
+    async def integrity_error_handler(request: Request, exc: IntegrityError) -> JSONResponse:
+        # Pisahkan pelanggaran constraint (409) dari gangguan koneksi DB (503).
+        # Hanya catat tipe exception, SQLSTATE, dan nama constraint — SQL mentah,
+        # parameter, dan kredensial DSN tidak pernah masuk log/respons.
+        orig = getattr(exc, "orig", None)
+        driver = type(orig).__name__ if orig else "unknown"
+        sqlstate = getattr(orig, "sqlstate", None) or getattr(orig, "pgcode", None) or "unknown"
+        diag = getattr(orig, "diag", None)
+        constraint = getattr(diag, "constraint_name", None) if diag is not None else None
+        logger.error(
+            "Konflik integritas database: %s (%s, sqlstate=%s, constraint=%s) — "
+            "respons 409 CONFLICT.",
+            type(exc).__name__,
+            driver,
+            sqlstate,
+            constraint or "unknown",
+        )
+        logger.debug("Detail konflik integritas database:", exc_info=exc)
+        return error_response(
+            409,
+            "Terjadi konflik data saat memproses permintaan. Silakan coba lagi.",
+            request_id=resolve_request_id(request),
+        )
+
     @app.exception_handler(DBAPIError)
     async def dbapi_error_handler(request: Request, exc: DBAPIError) -> JSONResponse:
         # Kegagalan DB (koneksi terputus, pooler tidak terjangkau, dsb.) → 503
         # yang bisa di-retry klien, BUKAN 500 + traceback panjang. Transaksi yang
         # gagal di tengah TIDAK pernah di-retry di sini (tak idempoten).
-        # Log ringkas: tipe exception + tipe driver. SQL, parameter, dan
-        # kredensial DSN tidak pernah masuk log/respons.
+        # Log ringkas: tipe exception, driver, dan SQLSTATE tersanitasi. SQL,
+        # parameter, dan kredensial DSN tidak pernah masuk log/respons.
         orig = getattr(exc, "orig", None)
         driver = type(orig).__name__ if orig else "unknown"
+        sqlstate = getattr(orig, "sqlstate", None) or getattr(orig, "pgcode", None) or "unknown"
         logger.error(
-            "Kegagalan database: %s (%s) — respons 503 DEPENDENCY_UNAVAILABLE.",
+            "Kegagalan database: %s (%s, sqlstate=%s) — respons 503 DEPENDENCY_UNAVAILABLE.",
             type(exc).__name__,
             driver,
+            sqlstate,
         )
         logger.debug("Detail kegagalan database:", exc_info=exc)
         return error_response(

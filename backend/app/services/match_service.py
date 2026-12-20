@@ -22,7 +22,10 @@ import uuid
 from datetime import UTC, datetime
 from pathlib import Path
 
-from sqlalchemy import select
+from sqlalchemy import func, select
+from sqlalchemy.dialects.postgresql import insert as pg_insert
+from sqlalchemy.dialects.sqlite import insert as sqlite_insert
+from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
 from app.ai.matching import gap, scorer
@@ -151,8 +154,11 @@ def _load_vector(
 
 def _resolve_vectors(
     db: Session, cv: CV, job: Job, settings: Settings
-) -> tuple[list[float], list[float], list[float], list[list[float]]]:
+) -> tuple[list[float] | None, list[float] | None, list[float] | None, list[list[float]] | None]:
     """(cv_vec, job_vec, job_title_vec, cv_title_vecs) model aktif.
+
+    Bila `settings.embeddings_enabled` False (mode ringan tanpa torch/ST),
+    kembalikan tuple None tanpa menyentuh tabel embedding atau model.
 
     Vektor dokumen di-embed on the fly bila belum ada. Semua JUDUL (judul
     lowongan + judul pengalaman CV) di-encode dalam SATU panggilan batch —
@@ -160,6 +166,9 @@ def _resolve_vectors(
     dan diteruskan ke score_pair sebagai `cv_title_vecs` (amandemen performa
     M4: jangan encode ulang judul per pasangan). Kosong → list kosong.
     """
+    if not settings.embeddings_enabled:
+        return None, None, None, None
+
     cv_vec = _load_vector(db, CvEmbedding, "cv_id", cv.id, "profile", settings)
     if cv_vec is None:
         embedding_service.embed_cv(db, cv.id, settings)
@@ -237,10 +246,33 @@ def _category_maps(
     return taxonomy_categories, build(candidate_slugs), build(job_slugs)
 
 
+def effective_weights(
+    settings: Settings, *, semantic_available: bool
+) -> tuple[float, float, float, float]:
+    """Bobot ternormalisasi yang benar-benar dipakai untuk scoring.
+
+    Saat `semantic_available` True: bobot konfigurasi apa adanya.
+    Saat False (mode ringan): bobot semantik 0, sisa tiga komponen dinormalisasi
+    ulang ke jumlah 1.
+    """
+    weights = tuple(float(w) for w in settings.match_weights)
+    if semantic_available:
+        return scorer.normalize_weights(weights)
+    non_sem = (0.0, weights[1], weights[2], weights[3])
+    if sum(non_sem) > 0.0:
+        return scorer.normalize_weights(non_sem)
+    return (0.0, 1.0 / 3.0, 1.0 / 3.0, 1.0 / 3.0)
+
+
 def build_model_version(settings: Settings) -> str:
     """model_version = embedding + bobot (x100) + versi kalibrasi aktif."""
-    weights = settings.match_weights
-    emb_code = EMBEDDING_CODES.get(settings.embedding_model, settings.embedding_model[:20])
+    semantic_on = bool(settings.embeddings_enabled)
+    weights = effective_weights(settings, semantic_available=semantic_on)
+    emb_code = (
+        EMBEDDING_CODES.get(settings.embedding_model, settings.embedding_model[:20])
+        if semantic_on
+        else "none"
+    )
     return MODEL_VERSION_FMT.format(
         emb=emb_code,
         a=int(round(weights[0] * 100)),
@@ -259,31 +291,81 @@ def _persist_match_result(
     result: dict,
     explanation: str,
 ) -> None:
-    """Replace baris match_results untuk (cv, job, model_version) — tidak commit."""
-    stale = db.scalars(
-        select(MatchResult).where(
-            MatchResult.cv_id == cv_id,
-            MatchResult.job_id == job_id,
-            MatchResult.model_version == model_version,
+    """Upsert atomik baris match_results untuk (cv, job, model_version) — tidak commit.
+
+    Memakai INSERT ... ON CONFLICT DO UPDATE pada PostgreSQL/SQLite agar
+    request konkuren (/compatibility & /gap paralel) tidak menabrak
+    UniqueViolation `uq_match_results_cv_id` (bug delete-then-insert lama).
+    """
+    values = {
+        "id": uuid.uuid4(),
+        "cv_id": cv_id,
+        "job_id": job_id,
+        "overall": float(result["overall"]),
+        "factors": result["factors"],
+        "matched_skills": result["matched"],
+        "missing_skills": result["missing"],
+        "evidence": None,
+        "top_experiences": result["top_experiences"],
+        "explanation": explanation,
+        "model_version": model_version,
+    }
+    update_fields = {
+        "overall": values["overall"],
+        "factors": values["factors"],
+        "matched_skills": values["matched_skills"],
+        "missing_skills": values["missing_skills"],
+        "evidence": values["evidence"],
+        "top_experiences": values["top_experiences"],
+        "explanation": values["explanation"],
+        "updated_at": func.now(),
+    }
+
+    dialect_name = db.bind.dialect.name if db.bind is not None else ""
+    if dialect_name == "postgresql":
+        stmt = (
+            pg_insert(MatchResult)
+            .values(**values)
+            .on_conflict_do_update(
+                index_elements=["cv_id", "job_id", "model_version"],
+                set_=update_fields,
+            )
         )
-    ).all()
-    for row in stale:
-        db.delete(row)
-    db.flush()
-    db.add(
-        MatchResult(
-            cv_id=cv_id,
-            job_id=job_id,
-            overall=float(result["overall"]),
-            factors=result["factors"],
-            matched_skills=result["matched"],
-            missing_skills=result["missing"],
-            evidence=None,
-            top_experiences=result["top_experiences"],
-            explanation=explanation,
-            model_version=model_version,
+        db.execute(stmt)
+        db.flush()
+        return
+    if dialect_name == "sqlite":
+        stmt = (
+            sqlite_insert(MatchResult)
+            .values(**values)
+            .on_conflict_do_update(
+                index_elements=["cv_id", "job_id", "model_version"],
+                set_=update_fields,
+            )
         )
-    )
+        db.execute(stmt)
+        db.flush()
+        return
+
+    # Fallback dialect lain: INSERT-first di SAVEPOINT, update saat konflik.
+    try:
+        with db.begin_nested():
+            db.add(MatchResult(**values))
+            db.flush()
+    except IntegrityError:
+        existing = db.scalars(
+            select(MatchResult).where(
+                MatchResult.cv_id == cv_id,
+                MatchResult.job_id == job_id,
+                MatchResult.model_version == model_version,
+            )
+        ).first()
+        if existing is None:
+            raise
+        for key, val in update_fields.items():
+            if key != "updated_at":
+                setattr(existing, key, val)
+        db.flush()
 
 
 # --- API publik service ---
@@ -302,13 +384,15 @@ def compute_match(db: Session, user: User, job_id: uuid.UUID, settings: Settings
     job_skills = _resolve_job_skills(db, job)
     cv_vec, job_vec, job_title_vec, cv_title_vecs = _resolve_vectors(db, cv, job, settings)
 
-    # Encoder judul terikat model aktif — hanya fallback bila cv_title_vecs
-    # tidak sejajar (normalnya tidak pernah dipanggil, lihat _resolve_vectors).
-    scorer.set_title_encoder(
-        lambda texts, _model=settings.embedding_model: embedding_service.get_embedder(
-            _model
-        ).encode(list(texts))
-    )
+    # Encoder judul terikat model aktif — hanya aktif bila embedding menyala.
+    if settings.embeddings_enabled:
+        scorer.set_title_encoder(
+            lambda texts, _model=settings.embedding_model: embedding_service.get_embedder(
+                _model
+            ).encode(list(texts))
+        )
+    else:
+        scorer.set_title_encoder(None)
 
     job_dict = {
         "title": job.title,
@@ -318,6 +402,7 @@ def compute_match(db: Session, user: User, job_id: uuid.UUID, settings: Settings
         "responsibilities": job.responsibilities,
         "seniority": job.seniority,
     }
+    semantic_available = bool(settings.embeddings_enabled and cv_vec and job_vec)
     result = score_pair(
         cv_payload=cv.extraction.payload or {},
         job=job_dict,
@@ -329,13 +414,19 @@ def compute_match(db: Session, user: User, job_id: uuid.UUID, settings: Settings
         weights=tuple(settings.match_weights),
         taxonomy_related=load_taxonomy_related(),
         cv_title_vecs=cv_title_vecs,
+        use_title_embeddings=semantic_available,
     )
 
     years_have = scorer.compute_years_have(cv.extraction.payload or {})
     years_req = scorer.compute_years_required(job_dict)
+    explanation_factors = (
+        result["factors"]
+        if semantic_available
+        else {k: v for k, v in result["factors"].items() if k != "semantic"}
+    )
     explanation = build_explanation(
         overall=result["overall"],
-        factors=result["factors"],
+        factors=explanation_factors,
         matched=result["matched"],
         missing=result["missing"],
         job_title=job.title,
@@ -352,11 +443,12 @@ def compute_match(db: Session, user: User, job_id: uuid.UUID, settings: Settings
     _persist_match_result(db, cv.id, job.id, model_version, result, explanation)
     db.commit()
 
+    norm_weights = effective_weights(settings, semantic_available=semantic_available)
     weights_dict = {
-        "semantic": float(settings.match_weights[0]),
-        "skill_coverage": float(settings.match_weights[1]),
-        "experience": float(settings.match_weights[2]),
-        "education": float(settings.match_weights[3]),
+        "semantic": round(float(norm_weights[0]), 4),
+        "skill_coverage": round(float(norm_weights[1]), 4),
+        "experience": round(float(norm_weights[2]), 4),
+        "education": round(float(norm_weights[3]), 4),
     }
     return {
         "job_id": job.id,
