@@ -41,6 +41,7 @@ from app.ai.matching.explainer import label_for
 from app.ai.matching.scorer import score_pair
 from app.core.config import Settings
 from app.models.ai import CvEmbedding, JobEmbedding
+from app.models.company import Company
 from app.models.job import Job
 from app.models.user import User
 from app.services import embedding_service, match_service, skill_service, taxonomy_service
@@ -107,9 +108,39 @@ def _sync_job_caches(
     ]
     jobs_fetched = 0
     if changed_jobs:
-        rows = db.scalars(select(Job).where(Job.id.in_(changed_jobs))).all()
-        for job in rows:
-            _JOB_DATA_CACHE[job.id] = (job.updated_at, _job_payload(job))
+        rows = db.execute(
+            select(
+                Job.id,
+                Job.updated_at,
+                Job.title,
+                Job.description,
+                Job.requirements,
+                Job.responsibilities,
+                Job.seniority,
+                Job.skills,
+                Job.location_text,
+                Job.employment_type,
+                Company.name.label("company_name"),
+            )
+            .outerjoin(Company, Job.company_id == Company.id)
+            .where(Job.id.in_(changed_jobs))
+        ).all()
+        for row in rows:
+            _JOB_DATA_CACHE[row.id] = (
+                row.updated_at,
+                {
+                    "id": row.id,
+                    "title": row.title,
+                    "description": row.description,
+                    "requirements": row.requirements,
+                    "responsibilities": row.responsibilities,
+                    "seniority": row.seniority,
+                    "skills": copy.deepcopy(row.skills) if row.skills else [],
+                    "company_name": row.company_name,
+                    "location_text": row.location_text,
+                    "employment_type": row.employment_type,
+                },
+            )
         jobs_fetched = len(rows)
 
     emb_meta: list = []
@@ -402,7 +433,9 @@ def recommend_jobs(
         payload["id"]: skill_service.normalize_job_skills(db, payload["skills"], index=alias_index)
         for payload in eligible
     }
-    canon_by_id = skill_service.canonical_map_for_normalized(db, normalized_by_job)
+    # Bangun peta id->CanonicalSkill langsung dari alias_index yang sudah
+    # ter-cache bebas-sesi (tanpa round-trip DB tambahan ke Supabase Pooler).
+    canon_by_id = {skill.id: skill for skill in alias_index.values()}
 
     scored: list[tuple[dict, dict]] = []
     for job, job_title_vec in zip(eligible, job_title_vecs, strict=True):
