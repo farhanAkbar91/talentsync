@@ -172,13 +172,21 @@ export default function RecommendationsPage() {
           <span
             className={
               "w-2.5 h-2.5 rounded-full inline-block " +
-              (state === "ready" ? "bg-tertiary" : "bg-secondary-fixed-dim")
+              (state === "ready"
+                ? "bg-tertiary"
+                : state === "error"
+                  ? "bg-error"
+                  : "bg-secondary-fixed-dim")
             }
           />
           <span className="text-xs text-on-surface-variant">
             Status CV:{" "}
             <strong className="text-on-surface font-semibold">
-              {state === "ready" ? "Terkonfirmasi" : "Belum Dikonfirmasi"}
+              {state === "ready"
+                ? "Terkonfirmasi"
+                : state === "error"
+                  ? "Gagal Memuat"
+                  : "Belum Dikonfirmasi"}
             </strong>
           </span>
         </div>

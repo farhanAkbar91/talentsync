@@ -155,6 +155,10 @@ _ALIAS_INDEX_CACHE: dict[str, CanonicalSkill] | None = None
 # O(jumlah entri) yang dulu dijalankan ULANG pada SETIAP normalize_skill.
 _SPLIT_CACHE: tuple[dict[str, CanonicalSkill], dict[str, CanonicalSkill]] | None = None
 
+# Gabungan (aliases + names, nama kanon menang) untuk jalur fuzzy — di-cache
+# bersama _SPLIT_CACHE agar tidak membangun ulang dict ~960 entri tiap miss.
+_MERGED_CACHE: dict[str, CanonicalSkill] | None = None
+
 # Memo keputusan normalisasi per (query, fuzzy_threshold). NILAI MURNI DATA
 # (str/float/bool/tuple) — tanpa objek ORM: keputusan fuzzy (SequenceMatcher
 # ~954 entri per nama tanpa padanan exact/alias) dihitung SEKALI per nama unik;
@@ -169,9 +173,10 @@ def reset_alias_index_cache() -> None:
 
     Satu pintu invalidasi: indeks alias, split lookup, dan memo normalisasi —
     seed_from_json memanggil ini saat taksonomi berubah."""
-    global _ALIAS_INDEX_CACHE, _SPLIT_CACHE, _NORMALIZE_CACHE
+    global _ALIAS_INDEX_CACHE, _SPLIT_CACHE, _MERGED_CACHE, _NORMALIZE_CACHE
     _ALIAS_INDEX_CACHE = None
     _SPLIT_CACHE = None
+    _MERGED_CACHE = None
     _NORMALIZE_CACHE.clear()
 
 
@@ -196,13 +201,29 @@ def _get_split(index: dict[str, CanonicalSkill]) -> tuple[dict, dict]:
     Indeks milik pemanggil (bukan cache proses) selalu dihitung segar: isinya
     bisa apa saja (test/CLI), memo tidak boleh mengasosiasinya dengan keputusan
     yang di-cache."""
-    global _SPLIT_CACHE
+    global _SPLIT_CACHE, _MERGED_CACHE
     if index is _ALIAS_INDEX_CACHE and _SPLIT_CACHE is not None:
         return _SPLIT_CACHE
     names, aliases = _split_lookup(index)
     if index is _ALIAS_INDEX_CACHE:
         _SPLIT_CACHE = (names, aliases)
+        _MERGED_CACHE = {**aliases, **names}
     return names, aliases
+
+
+def _get_merged(
+    index: dict[str, CanonicalSkill],
+    names: dict[str, CanonicalSkill],
+    aliases: dict[str, CanonicalSkill],
+) -> dict[str, CanonicalSkill]:
+    """Gabungan aliases+names (nama kanon menang) — ter-cache untuk indeks proses."""
+    global _MERGED_CACHE
+    if index is _ALIAS_INDEX_CACHE and _MERGED_CACHE is not None:
+        return _MERGED_CACHE
+    merged = {**aliases, **names}
+    if index is _ALIAS_INDEX_CACHE:
+        _MERGED_CACHE = merged
+    return merged
 
 
 def _normalize_from_decision(
@@ -300,14 +321,40 @@ def normalize_skill(
 
     # Fuzzy terkendali: nilai terbaik PER skill (satu skill bisa punya beberapa
     # alias dengan skor mirip — tidak dihitung sebagai kompetitor).
+    # Gunakan satu SequenceMatcher (seq2=query tetap sehingga b2j dihitung
+    # sekali per query) + prune real_quick_ratio/quick_ratio (batas atas
+    # matematis eksak di difflib) sebelum memanggil ratio() — hasil identik,
+    # tapi jauh lebih cepat saat cache dingin pada CPU terbatas.
+    merged = _get_merged(resolved_index, names, aliases)
+    min_needed = min(fuzzy_threshold, FUZZY_SUGGEST_MIN)
+    matcher = SequenceMatcher(None, "", query)
     per_skill: dict[object, tuple[float, CanonicalSkill]] = {}
     best_nk: dict[object, str] = {}
-    for nk, skill in {**aliases, **names}.items():
-        ratio = SequenceMatcher(None, query, nk).ratio()
+    for nk, skill in merged.items():
+        matcher.set_seq1(nk)
+        if matcher.real_quick_ratio() < min_needed:
+            continue
+        if matcher.quick_ratio() < min_needed:
+            continue
+        ratio = matcher.ratio()
+        if ratio < min_needed:
+            continue
         current = per_skill.get(skill.id)
         if current is None or ratio > current[0]:
             per_skill[skill.id] = (ratio, skill)
             best_nk[skill.id] = nk
+
+    if not per_skill:
+        if use_memo:
+            _NORMALIZE_CACHE[memo_key] = ("none", None, 0.0, True, ())
+        return {
+            "canonical": None,
+            "confidence": 0.0,
+            "method": "none",
+            "needs_review": True,
+            "suggestions": [],
+        }
+
     ranked = sorted(per_skill.values(), key=lambda item: item[0], reverse=True)
 
     best_ratio, best_skill = ranked[0]
