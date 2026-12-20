@@ -17,6 +17,7 @@ from app.core.context import request_id_ctx
 from app.core.errors import register_error_handlers
 from app.core.logging import configure_logging
 from app.db.session import build_engine
+from app.db.session import engine as default_engine
 
 logger = logging.getLogger(__name__)
 
@@ -165,9 +166,11 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             _app.state.engine.dispose()
 
     app = FastAPI(title=s.app_name, version=APP_VERSION, lifespan=lifespan)
-    # Settings & engine terikat ke instance aplikasi (memudahkan pengujian terisolasi).
+    # Settings & engine terikat ke instance aplikasi. Di produksi (settings=None),
+    # pakai ulang engine bersama dari app.db.session agar tidak membuka dua pool
+    # koneksi ke Supabase; test terisolasi (settings custom) mendapat engine sendiri.
     app.state.settings = s
-    app.state.engine = build_engine(s.database_url)
+    app.state.engine = build_engine(s.database_url) if settings is not None else default_engine
 
     app.add_middleware(
         CORSMiddleware,

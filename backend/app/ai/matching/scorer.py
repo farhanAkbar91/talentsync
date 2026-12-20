@@ -333,22 +333,29 @@ def evaluate_education(cv_payload: dict, job: dict) -> float:
 def evaluate_experience(
     cv_payload: dict,
     job: dict,
-    job_title_vec: list[float],
+    job_title_vec: list[float] | None,
     cv_title_vecs: list[list[float]] | None = None,
+    *,
+    use_title_embeddings: bool = True,
 ) -> tuple[float, list[dict]]:
     """F_experience BEKU + top_experiences (judul ber-cosine tertinggi).
 
     `cv_title_vecs` = vektor judul pengalaman SEJAJAR dengan urutan
     cv_payload["experiences"] (dihitung pemanggil SEKALI per CV — jangan encode
     ulang per pasangan, lihat benchmark M4). None atau panjang tak cocok →
-    fallback encode di sini (total, tidak crash). Mengembalikan
-    (f_experience, top_experiences). Tanpa judul/vektor judul →
+    fallback encode di sini (total, tidak crash). Bila `use_title_embeddings`
+    False (mode ringan tanpa embedding), skor pengalaman dinormalisasi ulang
+    hanya dari rasio tahun pengalaman (tanpa penalti 0.4 dari title similarity).
+    Mengembalikan (f_experience, top_experiences). Tanpa judul/vektor judul →
     title_similarity 0.0 (kontrak). Cosine negatif dijepit ke 0 (tanpa sinyal).
     """
     years_req = compute_years_required(job)
     years_have = compute_years_have(cv_payload)
     ratio = min(years_have, float(years_req)) / max(float(years_req), 1.0)
     ratio = max(0.0, min(1.0, ratio))
+
+    if not use_title_embeddings:
+        return 100.0 * ratio, []
 
     # Enumerasi mentah: cv_title_vecs sejajar dengan payload APA ADANYA (termasuk
     # entri bukan-dict / tanpa judul) — indeks dipakai mengambil vektor pasangannya.
@@ -401,15 +408,16 @@ def score_pair(
     *,
     cv_payload: dict,
     job: dict,
-    cv_vec: list[float],
-    job_vec: list[float],
-    job_title_vec: list[float],
+    cv_vec: list[float] | None,
+    job_vec: list[float] | None,
+    job_title_vec: list[float] | None,
     candidate_slugs: set[str],
     explicit_slugs: set[str],
     weights: tuple[float, float, float, float],
     taxonomy_related: dict[str, set[str]],
     calibration_version: str = "v1",
     cv_title_vecs: list[list[float]] | None = None,
+    use_title_embeddings: bool | None = None,
 ) -> dict:
     """Skor kompatibilitas satu pasangan CV-lowongan (fungsi murni, kontrak BEKU).
 
@@ -418,7 +426,11 @@ def score_pair(
     `cv_title_vecs` (opsional): vektor judul pengalaman sejajar urutan
     cv_payload["experiences"] — WAJIB disediakan pemanggil bervolume tinggi
     (service) agar judul tidak di-embed ulang per pasangan; None/panjang tak
-    cocok → fallback encode internal. `calibration_version` bersifat
+    cocok → fallback encode internal. Saat `cv_vec` atau `job_vec` None
+    (mode ringan / embedding tidak tersedia), bobot semantik di-nol-kan dan
+    bobot tiga faktor tersisa dinormalisasi ulang ke jumlah 1 — kandidat tidak
+    dihukum skor semantik 0. `use_title_embeddings` default mengikuti
+    ketersediaan `cv_vec` & `job_vec`. `calibration_version` bersifat
     traceability (skor selalu dari anchor berkas/parameter). Semua fungsi
     total: field kosong/aneh → skor 0 tanpa exception.
     """
@@ -427,16 +439,30 @@ def score_pair(
     cv_payload = cv_payload or {}
     job = job or {}
 
-    f_semantic = map_cosine(cosine(cv_vec, job_vec))
+    has_semantic = bool(cv_vec) and bool(job_vec)
+    title_emb = has_semantic if use_title_embeddings is None else use_title_embeddings
+
+    f_semantic = map_cosine(cosine(cv_vec, job_vec)) if has_semantic else 0.0
     f_skill, matched, missing = evaluate_skills(
         cv_payload, job, candidate_slugs, explicit_slugs, taxonomy_related or {}
     )
     f_experience, top_experiences = evaluate_experience(
-        cv_payload, job, job_title_vec, cv_title_vecs
+        cv_payload,
+        job,
+        job_title_vec,
+        cv_title_vecs,
+        use_title_embeddings=title_emb,
     )
     f_education = evaluate_education(cv_payload, job)
 
-    norm = normalize_weights(weights)
+    if has_semantic:
+        norm = normalize_weights(weights)
+    else:
+        non_sem = (0.0, float(weights[1]), float(weights[2]), float(weights[3]))
+        if sum(non_sem) > 0.0:
+            norm = normalize_weights(non_sem)
+        else:
+            norm = (0.0, 1.0 / 3.0, 1.0 / 3.0, 1.0 / 3.0)
     overall = (
         norm[0] * f_semantic + norm[1] * f_skill + norm[2] * f_experience + norm[3] * f_education
     )

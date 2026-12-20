@@ -87,15 +87,13 @@ def _job_payload(job: Job) -> dict:
 
 
 def _sync_job_caches(
-    db: Session, settings: Settings
+    db: Session, settings: Settings, *, include_vectors: bool = True
 ) -> tuple[dict[uuid.UUID, dict], dict[uuid.UUID, list[float]], int, int]:
     """Sinkronkan cache payload & vektor dengan keadaan DB (otoritatif).
 
     Dua query metadata kecil (id + updated_at) dijalankan setiap permintaan;
-    fetch penuh hanya untuk id yang berubah atau baru. Mengembalikan
-    (payload_by_id, vectors_by_id, jobs_fetched, vectors_fetched) — payload &
-    vektor berisi SELURUH lowongan aktif dan SELURUH vektor aktif model aktif
-    persis seperti hasil query langsung (nilai identik untuk updated_at sama).
+    fetch penuh hanya untuk id yang berubah atau baru. Bila `include_vectors`
+    False (mode ringan), query `job_embeddings` dilewati seluruhnya.
     """
     active_meta = db.execute(
         select(Job.id, Job.updated_at).where(Job.status == "active", Job.deleted_at.is_(None))
@@ -114,33 +112,35 @@ def _sync_job_caches(
             _JOB_DATA_CACHE[job.id] = (job.updated_at, _job_payload(job))
         jobs_fetched = len(rows)
 
-    emb_meta = db.execute(
-        select(JobEmbedding.job_id, JobEmbedding.updated_at)
-        .join(Job, JobEmbedding.job_id == Job.id)
-        .where(
-            Job.status == "active",
-            Job.deleted_at.is_(None),
-            JobEmbedding.model == settings.embedding_model,
-            JobEmbedding.text_kind == embedding_service.TEXT_KIND_JOB,
-        )
-    ).all()
-    changed_vecs = [
-        jid
-        for jid, upd in emb_meta
-        if (entry := _JOB_VECTOR_CACHE.get(jid)) is None or entry[0] != upd
-    ]
+    emb_meta: list = []
     vectors_fetched = 0
-    if changed_vecs:
-        rows = db.execute(
-            select(JobEmbedding.job_id, JobEmbedding.updated_at, JobEmbedding.embedding).where(
-                JobEmbedding.job_id.in_(changed_vecs),
+    if include_vectors:
+        emb_meta = db.execute(
+            select(JobEmbedding.job_id, JobEmbedding.updated_at)
+            .join(Job, JobEmbedding.job_id == Job.id)
+            .where(
+                Job.status == "active",
+                Job.deleted_at.is_(None),
                 JobEmbedding.model == settings.embedding_model,
                 JobEmbedding.text_kind == embedding_service.TEXT_KIND_JOB,
             )
         ).all()
-        for jid, upd, emb in rows:
-            _JOB_VECTOR_CACHE[jid] = (upd, list(emb))
-        vectors_fetched = len(rows)
+        changed_vecs = [
+            jid
+            for jid, upd in emb_meta
+            if (entry := _JOB_VECTOR_CACHE.get(jid)) is None or entry[0] != upd
+        ]
+        if changed_vecs:
+            rows = db.execute(
+                select(JobEmbedding.job_id, JobEmbedding.updated_at, JobEmbedding.embedding).where(
+                    JobEmbedding.job_id.in_(changed_vecs),
+                    JobEmbedding.model == settings.embedding_model,
+                    JobEmbedding.text_kind == embedding_service.TEXT_KIND_JOB,
+                )
+            ).all()
+            for jid, upd, emb in rows:
+                _JOB_VECTOR_CACHE[jid] = (upd, list(emb))
+            vectors_fetched = len(rows)
 
     # Pengaman memori: katalog normal jauh di bawah ini; bila melesat (mis.
     # proses berumur panjang melihat jutaan id), reset — request berikutnya
@@ -151,7 +151,11 @@ def _sync_job_caches(
         _JOB_VECTOR_CACHE.clear()
 
     payloads = {jid: _JOB_DATA_CACHE[jid][1] for jid in active_by_id if jid in _JOB_DATA_CACHE}
-    vectors = {jid: _JOB_VECTOR_CACHE[jid][1] for jid, _ in emb_meta if jid in _JOB_VECTOR_CACHE}
+    vectors = (
+        {jid: _JOB_VECTOR_CACHE[jid][1] for jid, _ in emb_meta if jid in _JOB_VECTOR_CACHE}
+        if include_vectors
+        else {}
+    )
     return payloads, vectors, jobs_fetched, vectors_fetched
 
 
@@ -189,33 +193,38 @@ def prime_caches(db: Session, settings: Settings) -> dict:
     Setiap langkah guarded: kegagalan tidak fatal (jalur on-demand tetap
     berjalan seperti sebelumnya). Mengembalikan rekap hitungan untuk log."""
     started = time.perf_counter()
-    payloads, vectors, jobs_fetched, vectors_fetched = _sync_job_caches(db, settings)
+    emb_on = bool(settings.embeddings_enabled)
+    payloads, vectors, jobs_fetched, vectors_fetched = _sync_job_caches(
+        db, settings, include_vectors=emb_on
+    )
     alias_index = taxonomy_service.load_alias_index(db)
 
     # Memo normalisasi untuk seluruh nama skill katalog (fuzzy dulu 17 dtk CPU).
     for payload in payloads.values():
         skill_service.normalize_job_skills(db, payload["skills"], index=alias_index)
 
-    # Encode judul seluruh lowongan aktif → cache teks (dulu 22-23 dtk CPU).
-    titles = [payload["title"] for payload in payloads.values()]
-    if titles:
-        embedding_service.get_embedder(settings.embedding_model).encode(titles)
-
-    # Lowongan aktif yang belum punya vektor → embed on the fly SEKALI di sini,
-    # bukan menggantung di request pengguna (90 job baru dari ingestion ≈ 90-120 dtk).
-    missing = [jid for jid in payloads if jid not in vectors]
+    titles: list[str] = []
     embedded = 0
-    for jid in missing:
-        try:
-            embedding_service.embed_job(db, jid, settings)
-            embedded += 1
-        except Exception as embed_error:
-            db.rollback()
-            logger.warning(
-                "Prime embed lowongan %s gagal — dilewati: %s", jid, type(embed_error).__name__
-            )
-    if embedded:
-        vectors.update(_fetch_vectors(db, missing, settings))
+    if emb_on:
+        # Encode judul seluruh lowongan aktif → cache teks (dulu 22-23 dtk CPU).
+        titles = [payload["title"] for payload in payloads.values()]
+        if titles:
+            embedding_service.get_embedder(settings.embedding_model).encode(titles)
+
+        # Lowongan aktif yang belum punya vektor → embed on the fly SEKALI di sini,
+        # bukan menggantung di request pengguna (90 job baru dari ingestion ≈ 90-120 dtk).
+        missing = [jid for jid in payloads if jid not in vectors]
+        for jid in missing:
+            try:
+                embedding_service.embed_job(db, jid, settings)
+                embedded += 1
+            except Exception as embed_error:
+                db.rollback()
+                logger.warning(
+                    "Prime embed lowongan %s gagal — dilewati: %s", jid, type(embed_error).__name__
+                )
+        if embedded:
+            vectors.update(_fetch_vectors(db, missing, settings))
 
     return {
         "jobs": len(payloads),
@@ -292,12 +301,17 @@ def recommend_jobs(
     cv = match_service._get_primary_cv(db, user)
     candidate_slugs, explicit_slugs = match_service._load_candidate_slugs(db, user)
 
-    cv_vec = match_service._load_vector(db, CvEmbedding, "cv_id", cv.id, "profile", settings)
-    if cv_vec is None:
-        embedding_service.embed_cv(db, cv.id, settings)
+    emb_on = bool(settings.embeddings_enabled)
+    cv_vec: list[float] | None = None
+    if emb_on:
         cv_vec = match_service._load_vector(db, CvEmbedding, "cv_id", cv.id, "profile", settings)
         if cv_vec is None:
-            raise match_service.MatchUnavailableError()
+            embedding_service.embed_cv(db, cv.id, settings)
+            cv_vec = match_service._load_vector(
+                db, CvEmbedding, "cv_id", cv.id, "profile", settings
+            )
+            if cv_vec is None:
+                raise match_service.MatchUnavailableError()
 
     payload = cv.extraction.payload or {}
     # Sejajar urutan payload experiences APA ADANYA (termasuk entri tanpa judul)
@@ -313,46 +327,53 @@ def recommend_jobs(
     # Payload berupa plain-dict bebas-session (kebal rollback — dulu rollback
     # jalur gagal-embed meng-expire 849 objek ORM dan memicu reload per objek).
     vectors_started = time.perf_counter()
-    payloads, job_vecs, jobs_fetched, vectors_fetched = _sync_job_caches(db, settings)
+    payloads, job_vecs, jobs_fetched, vectors_fetched = _sync_job_caches(
+        db, settings, include_vectors=emb_on
+    )
     active_ids = list(payloads)
 
-    missing = [jid for jid in active_ids if jid not in job_vecs]
-    for job_id in missing:
-        try:
-            embedding_service.embed_job(db, job_id, settings)
-        except Exception as embed_error:
-            # Dilewati (lowongan ini tidak ikut dinilai) — kegagalan operasional
-            # yang diharapkan: log ringkas per kejadian, TANPA traceback penuh
-            # (dulu membanjiri terminal saat DB tidak stabil).
-            db.rollback()  # bersihkan transaksi; lowongan ini saja yang dilewati
-            logger.warning(
-                "Embed on the fly lowongan %s gagal — dilewati: %s",
-                job_id,
-                type(embed_error).__name__,
-            )
-    if missing:
-        # Ambil vektor yang baru saja di-embed on the fly (kecil: hanya id yang
-        # tadi hilang) dan masukkan ke cache — kesegaran tetap otoritatif.
-        fresh = db.execute(
-            select(JobEmbedding.job_id, JobEmbedding.updated_at, JobEmbedding.embedding).where(
-                JobEmbedding.job_id.in_(missing),
-                JobEmbedding.model == settings.embedding_model,
-                JobEmbedding.text_kind == embedding_service.TEXT_KIND_JOB,
-            )
-        ).all()
-        for jid, upd, emb in fresh:
-            _JOB_VECTOR_CACHE[jid] = (upd, list(emb))
-            job_vecs[jid] = _JOB_VECTOR_CACHE[jid][1]
+    if emb_on:
+        missing = [jid for jid in active_ids if jid not in job_vecs]
+        for job_id in missing:
+            try:
+                embedding_service.embed_job(db, job_id, settings)
+            except Exception as embed_error:
+                # Dilewati (lowongan ini tidak ikut dinilai) — kegagalan operasional
+                # yang diharapkan: log ringkas per kejadian, TANPA traceback penuh
+                # (dulu membanjiri terminal saat DB tidak stabil).
+                db.rollback()  # bersihkan transaksi; lowongan ini saja yang dilewati
+                logger.warning(
+                    "Embed on the fly lowongan %s gagal — dilewati: %s",
+                    job_id,
+                    type(embed_error).__name__,
+                )
+        if missing:
+            # Ambil vektor yang baru saja di-embed on the fly (kecil: hanya id yang
+            # tadi hilang) dan masukkan ke cache — kesegaran tetap otoritatif.
+            fresh = db.execute(
+                select(JobEmbedding.job_id, JobEmbedding.updated_at, JobEmbedding.embedding).where(
+                    JobEmbedding.job_id.in_(missing),
+                    JobEmbedding.model == settings.embedding_model,
+                    JobEmbedding.text_kind == embedding_service.TEXT_KIND_JOB,
+                )
+            ).all()
+            for jid, upd, emb in fresh:
+                _JOB_VECTOR_CACHE[jid] = (upd, list(emb))
+                job_vecs[jid] = _JOB_VECTOR_CACHE[jid][1]
     embed_on_the_fly_ms = (time.perf_counter() - vectors_started) * 1000
 
-    eligible = [payloads[jid] for jid in active_ids if jid in job_vecs]
+    eligible = (
+        [payloads[jid] for jid in active_ids if jid in job_vecs]
+        if emb_on
+        else [payloads[jid] for jid in active_ids]
+    )
     cv_title_vecs: list[list[float]] = []
     # Vektor judul lowongan: WAJIB didefinisikan di sini (bukan hanya di dalam
     # `if eligible`) — zip(..., strict=True) dievaluasi meski eligible kosong,
     # dan variabel tak terdefinisi berarti UnboundLocalError (500) ketika TIDAK
     # ada satu pun lowongan aktif yang bisa dinilai.
-    job_title_vecs: list[list[float]] = []
-    if eligible:
+    job_title_vecs: list[list[float] | None] = [None] * len(eligible)
+    if emb_on and eligible:
         # Encoder judul terikat model aktif — fallback defensif bila vektor judul
         # tak sejajar (normalnya tidak pernah dipakai, mirror match_service).
         scorer.set_title_encoder(
@@ -368,6 +389,8 @@ def recommend_jobs(
         n_jobs = len(eligible)
         job_title_vecs = [list(vector) for vector in encoded[:n_jobs]]
         cv_title_vecs = [list(vector) for vector in encoded[n_jobs:]]
+    else:
+        scorer.set_title_encoder(None)
 
     # 4) Skor per pasangan — skill lowongan di-resolve SEKALI untuk semua
     #    lowongan (anti N+1): satu indeks alias + satu query CanonicalSkill
@@ -396,14 +419,15 @@ def recommend_jobs(
         result = score_pair(
             cv_payload=payload,  # payload CV (bukan job) — didefinisikan di tahap 1
             job=job_dict,
-            cv_vec=cv_vec,
-            job_vec=job_vecs[job["id"]],
+            cv_vec=cv_vec if emb_on else None,
+            job_vec=job_vecs[job["id"]] if emb_on else None,
             job_title_vec=job_title_vec,
             candidate_slugs=candidate_slugs,
             explicit_slugs=explicit_slugs,
             weights=tuple(settings.match_weights),
             taxonomy_related=taxonomy_related,
-            cv_title_vecs=cv_title_vecs,
+            cv_title_vecs=cv_title_vecs if emb_on else None,
+            use_title_embeddings=emb_on,
         )
         scored.append((job, result))
 
